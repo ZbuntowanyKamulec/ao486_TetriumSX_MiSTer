@@ -276,7 +276,7 @@ wire [63:0] mem_writedata;
 wire [63:0] mem_readdata;
 wire  [7:0] mem_byteenable;
 wire        mem_idle;
-wire  [3:0] mem_burstcount;
+wire  [4:0] mem_burstcount;
 wire        mem_write;
 wire        mem_read;
 wire        mem_waitrequest;
@@ -293,7 +293,7 @@ wire  [5:0] video_rd_seg;
 
 assign      DDRAM_CLK = clk_sys;
 
-l2_cache cache
+ram_direct cache
 (
 	.CLK               (clk_sys),
 	.RESET             (reset),

@@ -1,31 +1,23 @@
 # ao486 TetriumSX for MiSTer
 
 ao486 with its CPU replaced by [Tetrium](https://github.com/ZbuntowanyKamulec/Tetrium): about
-1.9-3x as fast as regular ao486 in most programs. Integer only (no FPU), like a 486SX. Everything
+2-3x as fast as regular ao486 in most programs. Integer only (no FPU), like a 486SX. Everything
 else (BIOS, VGA, sound, disks, OSD) is ao486's, and the ao486 README below still applies.
 
 ## Installation
 
-- Copy `ao486_TetriumSX_<date>.rbf` (and/or the overclocked `ao486_TetriumSX_OC_<date>.rbf`)
-  from `releases` to `_Computer` on the SD card.
+- Copy `ao486_TetriumSX_<date>.rbf` from `releases` to `_Computer` on the SD card.
 - Copy [boot0.rom](releases/boot0.rom) to `games/ao486`. The BIOS must be from 2026-11-20 or
   newer: with an older one, programs that use the BIOS wait function hang (e.g. Windows 98 boot).
 
-The core uses ao486's folder and settings file, but keeps its own CPU Clock and L2 Cache
-settings, so regular ao486's settings are not affected.
+The core uses ao486's folder and settings file, but keeps its own CPU Clock setting, so
+regular ao486's settings are not affected.
 
 ## Settings
 
 - CPU Clock (main menu): 69, 35, 17 or 8.7 MHz
-- L2 Cache (Hardware): On / Off
 
 For games that need a slower PC than 8.7 MHz, or L1 cache off, use regular ao486.
-
-## Overclocked build
-
-`ao486_TetriumSX_OC` runs the CPU at 82 MHz instead of 69 MHz (CPU Clock: 82, 41, 20 or 10 MHz).
-It is about 18% faster than the 69 MHz build. It does not meet Quartus timing at 82 MHz, so it
-may be unstable on some boards. If something crashes or hangs, try the 69 MHz build before reporting it.
 
 ## Performance
 
@@ -33,30 +25,30 @@ Regular ao486 (90 MHz) and TetriumSX (69 MHz) on the same MiSTer.
 
 | Program | ao486 | TetriumSX | Perf gain |
 |---|---|---|---|
-| Duke Nukem 3D, 320×200, default settings | 16 FPS | 30 FPS | 1.9× |
-| Doom 1.9, `-timedemo demo3`, high detail, full screen | 20.92 FPS | 40.66 FPS | 1.9× |
-| 3DBench 1.0c | 43.6 FPS | 100.2 FPS | 2.3× |
-| CPU-Z 1.04 Vintage Edition, Windows 98 SE | ~34 | ~101 | 3× |
+| Duke Nukem 3D, 320×200, default settings | 16 FPS | 33 FPS | 2.1× |
+| Doom 1.9, `-timedemo demo3`, high detail, full screen | 20.92 FPS | 43.02 FPS | 2.1× |
+| 3DBench 1.0c | 43.6 FPS | 108.2 FPS | 2.5× |
+| CPU-Z 1.04 Vintage Edition, Windows 98 SE | ~34 | 102.2 | 3× |
 | System Information (Norton Utilities), CPU speed index | 69 | 299 | 4.3× |
 
 <table>
 <tr>
-<td><img src="doc/benchmarks/doom.png" width="360"><br>Doom 1.9, demo3: 40.66 FPS</td>
-<td><img src="doc/benchmarks/sysinfo.png" width="360"><br>System Information: 299 (69 MHz build; it estimates the clock from a timing loop, hence "82 MHz")</td>
+<td><img src="doc/benchmarks/doom.png" width="360"><br>Doom 1.9, demo3: 43.02 FPS</td>
+<td><img src="doc/benchmarks/sysinfo.png" width="360"><br>System Information: 299 (it estimates the clock from a timing loop, hence "82 MHz")</td>
 </tr>
 <tr>
-<td><img src="doc/benchmarks/pcpbench.png" width="360"><br>PC Player Benchmark, VGA: 16.5 FPS</td>
-<td><img src="doc/benchmarks/3dbench.png" width="360"><br>3DBench 1.0c: 100.2 FPS</td>
+<td><img src="doc/benchmarks/pcpbench.png" width="360"><br>PC Player Benchmark, VGA: 19.4 FPS</td>
+<td><img src="doc/benchmarks/3dbench.png" width="360"><br>3DBench 1.0c: 108.2 FPS</td>
 </tr>
 <tr>
-<td><img src="doc/benchmarks/duke3d.png" width="360"><br>Duke Nukem 3D: ~30 FPS</td>
+<td><img src="doc/benchmarks/duke3d.png" width="360"><br>Duke Nukem 3D: ~33 FPS</td>
 <td></td>
 </tr>
 </table>
 
 ## Reporting bugs
 
-Open an issue here only if the problem happens on the standard 69 MHz build and regular ao486
+Open an issue here only if the problem happens on this core and regular ao486
 handles the same program correctly (same BIOS, disk image and settings). If regular ao486 fails
 too, it's an ao486 issue: report it to [ao486_MiSTer](https://github.com/MiSTer-devel/ao486_MiSTer/issues).
 
@@ -65,28 +57,27 @@ too, it's an ao486 issue: report it to [ao486_MiSTer](https://github.com/MiSTer-
 - `rtl/tetrium`: the CPU, a subtree of the [Tetrium](https://github.com/ZbuntowanyKamulec/Tetrium)
   repository. CPU fixes are made there and pulled in with
   `git subtree pull --prefix=rtl/tetrium https://github.com/ZbuntowanyKamulec/Tetrium main --squash`
-- `rtl/tetrium_ao486.sv`: connects the CPU to the ao486 system; `rtl/cache/l2_cache.v` has a
-  64-bit CPU port.
+- `rtl/tetrium_ao486.sv`: connects the CPU to the ao486 system. `rtl/cache/ram_direct.v`
+  replaces ao486's L2 cache: the CPU's 64-bit memory port goes straight to DDR3 (a
+  critical-word-first line fill that wraps around its line is two DDR3 reads).
 - `sim/tetrium`: Verilator simulation of the whole system.
-- The OC build differs only in the PLL output (`rtl/pll/pll_0002.v`: c0 hi/lo 6/5, 81.82 MHz)
-  and the clock tables and CPU Clock names in `ao486.sv` (81818181, `'h20605`).
 
 Build with Quartus 17.0, see "Building core" below.
 
 ## FPGA resources
 
-69 MHz build (DE10-Nano, Cyclone V 5CSEBA6, Quartus 17.0, seed 3). Worst setup slack +0.407 ns
-on the 69 MHz system clock.
+Release build (DE10-Nano, Cyclone V 5CSEBA6, Quartus 17.0, seed 2). Worst setup slack
++0.335 ns on the 69 MHz system clock, all clocks met.
 
 | | Whole core | Tetrium CPU |
 |---|---|---|
-| Logic (ALMs) | 37,595 / 41,910 (90%) | 19,182 |
-| Registers | 38,436 | 13,788 |
-| RAM blocks (M10K) | 553 / 553 (100%) | 135 |
+| Logic (ALMs) | 36,005 / 41,910 (86%) | 18,116 |
+| Registers | 37,180 | 12,569 |
+| RAM blocks (M10K) | 492 / 553 (89%) | 104 |
 | DSP blocks | 41 / 112 (37%) | 3 |
 
-The CPU column includes its caches, TLBs, microcode ROM and the bus bridge; the L2 cache (691
-ALMs, 32 M10K) is part of the system.
+The CPU column includes its caches, TLBs, microcode ROM and the bus bridge; `ram_direct` (156
+ALMs, no RAM blocks) is part of the system.
 
 ## Credits and license
 
@@ -129,12 +120,11 @@ HDD image is a raw image with MBR. It can be opened in Windows/Linux by many app
 so it's possible to prepare a HDD in windows/linux (in most cases you need to work with .img files, then just rename it to .vhd extension)
 
 ### Core Speed and Options and Drivers
-The default CPU clock is 69MHz with the L2 cache enabled.  Some games, especially older games, are sensitive to speed and cache so you can change the CPU clock and cache to fit the game.
+The default CPU clock is 69MHz.  Some games, especially older games, are sensitive to speed so you can change the CPU clock to fit the game.
 Optionally you can use the sysctl.exe program to automatically change these settings before launching your game.  This is especially useful for batch scripts where you want to change those options and then set it back after the game exits.
 
 Core options:
 * CPU Clock (main menu): 69MHz, 35MHz, 17MHz, 8.7MHz (69MHz)
-* L2 Cache (Hardware): On, Off (On)
 * RAM Size (Hardware): 256MB, 16MB (256MB)
 
 Optional programs and drivers:  https://github.com/MiSTer-devel/ao486_MiSTer/tree/master/releases/drv
@@ -144,7 +134,7 @@ Optional programs and drivers:  https://github.com/MiSTer-devel/ao486_MiSTer/tre
 * modem9x.inf: Used for Windows modem setup.
 * mpuctl.exe: tool for sending commands to the optional mt32-pi baremetal synth.  See reference below.
 * sbctl.exe: set Sound Blaster configs.  Supported: I5,I7,I10,H5,H1,T4,T6
-* sysctl.exe: Used for setting core options and cache referenced above from command line. Usage: SYSCTL SYS/MENU 90Mhz/56Mhz/30Mhz/15Mhz L1+/L1- L2+/L2-  (with TetriumSX: 90/56/30/15 select a CPU clock of 69/35/17/8.7 MHz; L1 has no effect)
+* sysctl.exe: Used for setting core options and cache referenced above from command line. Usage: SYSCTL SYS/MENU 90Mhz/56Mhz/30Mhz/15Mhz L1+/L1- L2+/L2-  (with TetriumSX: 90/56/30/15 select a CPU clock of 69/35/17/8.7 MHz; L1 and L2 have no effect)
 
 ### Gravis UltraSound
 Default config: baseport=240, IRQ1=7, IRQ2=7, DMA1=7, DMA2=7. (SET ULTRASND=240,7,7,7,7)

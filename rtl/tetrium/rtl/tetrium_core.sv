@@ -95,7 +95,7 @@ module tetrium_core #(
   // fetch <-> decode
   logic q_full, q_push, q_pt;
   logic [63:0] q_data;
-  logic [223:0] q_pd;
+  logic [95:0] q_pd;
   logic [2:0] q_s, q_e;
   logic [31:0] q_ptgt;
   logic [31:3] q_lin;
@@ -119,6 +119,10 @@ module tetrium_core #(
   logic a_valid, a_vld_eff, a_last, a_repkill, hold_a, a2_valid;
   logic [AF_BITS-1:0] a_af;
   logic [UW_BITS-1:0] a_uw;
+`ifdef UCOV
+  logic [ROM_AW-1:0] a_upc;            // microcode coverage (testbench): ROM address in A / M
+  logic [ROM_AW:0]   m_upc;
+`endif
   logic [7:0] c_op, c_modrm;
   logic c_pg, c_os32, c_as32, c_lock, c_ud;
   logic [2:0] m_xc;
@@ -142,6 +146,7 @@ module tetrium_core #(
   logic [31:0] d_btb_lin;
   // agu -> mem/exec
   logic [9:0] ac_row, ac_row1;
+  logic [1:0] ac_w2;
   logic [44:0] a_sel;
   logic m_valid, m_last, m_bnd, m_w, m_pt, m_inj, m_cxnz, m_ataken, m_aex, m_pg, m_os32, m_lock;
   logic [UW_BITS-1:0] m_uw;
@@ -154,6 +159,7 @@ module tetrium_core #(
   logic [2:0] m_abr;
   logic [31:0] m_lin, m_slin, m_brlin;
   logic [31:2] m_lin4, m_slin4;
+  logic [3:0]  m_l20;
   logic m_spw, m_siw, m_diw, m_cxw;
   logic [31:0] m_spv, m_siv, m_div, m_cxv;
   logic [1:0]  m_sz, m_msz;
@@ -172,6 +178,10 @@ module tetrium_core #(
   logic [31:0] m_data, x_data;
   logic [3:0] x_hb;
   logic m_ldwait, x_act, x_hit, x_cached, x_fill, x_fill_done, du_req;
+  logic x_fbg, x_fsame, dc_whold, x_tb, x_cd;
+  logic [3:0] x_fcov;
+  logic [31:0] x_fdat;
+  logic [6:2] dfill_cw;
   logic [31:0] x_lin;
   logic [31:2] x_lin4;
   logic [1:0]  x_sz;
@@ -200,7 +210,8 @@ module tetrium_core #(
   logic        ss_snap, ss_rest;
   logic w_nowr;
   logic w_v, w_two, w_hlo, w_hhi, e_st_hlo, e_st_hhi;
-  logic [1:0] w_wlo, w_whi, e_st_wlo, e_st_whi, w_sz;
+  logic [2:0] w_wlo, w_whi, e_st_wlo, e_st_whi;   // D-cache ways
+  logic [1:0] w_sz;
   logic [31:0] e_st_lin;
   logic [31:2] e_st_lin4;
   logic [31:0] w_lin;
@@ -237,10 +248,15 @@ module tetrium_core #(
   // biu
   logic if_req, if_we, if_done, df_we, df_done, du_done;
   logic [31:4] if_line;
-  logic [1:0] f_row, f_hm;
+  logic [3:0] f_row;
+  logic [1:0] f_hm;
   logic [63:0] f_data;
   logic [31:0] rdata32;
   logic smc_hit, snp_hit, smc_hold;
+  // A20M# change (the cycle it changes): E refetches after the current instruction
+  logic a20_q;
+  always_ff @(posedge clk) a20_q <= a20m;
+  wire  a20_chg = !rst && (a20m != a20_q);
 
   // ---------------------------------------------------------------- paging (tetrium_mmu)
   wire         pgon = e_cr0[31] && e_cr0[0];
@@ -275,7 +291,8 @@ module tetrium_core #(
   logic [41:0] w_e;
   logic [1:0]  w_way;
   logic        e_lpp_ld, e_lps_ld, x_pcd, ff_flt, ff_go;
-  logic [31:0] ff_lin;
+  logic [31:0] ff_lin, fw_lin;
+  logic        f_past;
   logic [31:12] m_pppn, m_sppn;
   logic        m_pok, m_ppcd, m_sok, e_st_xp;
   logic [1:0]  m_ucpl;
@@ -413,12 +430,12 @@ module tetrium_core #(
       .fill_req(if_req), .fill_line(if_line), .fill_we(if_we), .fill_row(f_row), .fill_hm(f_hm),
       .fill_data(f_data), .fill_done(if_done),
       .snp_v(isn_v), .snp_line(isn_l),
-      .wsn_v(w_v && !hold_w), .wsn_l0(w_lin[31:3]), .wsn_l1(w_l1),
+      .wsn_v(w_v && !hold_w), .w_occ(w_v), .wsn_l0(w_lin[31:3]), .wsn_l1(w_l1),
       .est_v(e_st_v), .est_l0(e_st_lin[31:3]), .est_l1(e_l1), .hold_w,
       .smc_hit, .snp_hit, .smc_hold,
       .pg(pg_f), .cpl3(cpl3_f), .fl_a, .fl_touch, .fl_hit, .fl_way, .fl_e, .lpf_kill, .tw_v, .tw_sw,
       .lt_v(f_lt_v), .lt_sw(f_lt_sw), .fe_drained, .f_req(f_preq), .f_acc(f_pacc), .f_done(f_pdone),
-      .w_ok, .w_err, .w_e, .w_way, .ff_flt, .ff_err, .ff_lin,
+      .w_ok, .w_err, .w_e, .w_way, .ff_flt, .ff_err, .ff_lin, .fw_lin, .f_past,
       .inv_all, .inv_busy(ic_ibusy), .cs_o(f_cs));
 
   tetrium_decode u_dec (
@@ -428,6 +445,9 @@ module tetrium_core #(
       .inject(d_inject), .inject_id(rd_injid), .inject_imm(rd_imm), .inject_ips(rd_ips), .inject_ipn(rd_ipn),
       .inject_os32(rd_os32), .inject_op(rd_op), .inject_int(rd_int), .inject_ecv(rd_ecvx), .inject_cnt(rd_cnt), .c_ecv,
       .hold_a, .a_repkill, .a_valid, .a_vld_eff, .a_last, .a_af, .a_sel, .a_uw,
+`ifdef UCOV
+      .a_upc,
+`endif
       .c_op, .c_pg, .c_modrm, .c_disp, .c_imm_o(c_imm), .c_ip_start, .c_ip_nx, .c_rep,
       .c_os32, .c_as32, .c_lock, .c_ud, .c_sreg, .c_pt, .c_ptgt, .c_bid, .c_inj, .c_srdm,
       .d_redir, .d_redir_ip, .d_btb_lin, .d_bid, .d_tbid, .q_empty(d_qempty), .d_starve);
@@ -435,6 +455,9 @@ module tetrium_core #(
   tetrium_agu u_agu (
       .clk, .rst,
       .a_vld_eff, .a_last, .a_af, .a_sel, .a_uw,
+`ifdef UCOV
+      .a_upc, .m_upc,
+`endif
       .c_op, .c_pg, .c_modrm, .c_disp, .c_imm, .c_ip_start, .c_ip_nx, .c_rep,
       .c_os32, .c_as32, .c_lock, .c_ud, .c_sreg, .c_pt, .c_ptgt, .c_bid, .c_inj, .c_srdm,
       .a_repkill, .hold_m, .hold_a, .a20m, .init_seg, .init_csbase, .flush_e(flush_r || rst), .e_gpr, .e_df, .e_pm, .e_t0, .e_byp_t0, .e_idtb, .e_gdtb, .e_ldtb, .e_trb, .e_trl, .e_tss32, .c_ecv, .a_ssbase, .a_sacc, .e_ldtw,
@@ -442,10 +465,10 @@ module tetrium_core #(
       .esw_en, .esw_r, .esw_k, .esw_base, .esw_lim, .esw_acc, .esw_db, .esw_nul, .edf_en, .edf_v, .ss_snap, .ss_rest,
       .m_dmask_in(m_valid ? m_dmask : 16'd0), .e_dmask_in(e_dmask),
       .e_dm_e, .e_byp_m, .e_byp_ok, .e_byp_32, .e_byp_d, .m_ldm, .m_ld32, .m_ldt0, .a2_valid,
-      .ac_row, .ac_row1,
+      .ac_row, .ac_row1, .ac_w2,
       .m_valid, .m_uw, .m_last, .m_bnd, .m_w, .m_sz, .m_msz, .m_op, .m_pg, .m_modrm, .m_imm, .m_disp, .m_ip_start,
       .m_ip_next, .m_sreg, .m_rep, .m_os32, .m_as32, .m_lock, .m_pt, .m_ptgt, .m_bid, .m_inj, .m_abr, .m_lin, .m_lin4, .m_tset0, .m_tset1, .m_off,
-      .m_slin, .m_slin4, .m_spw, .m_spv, .m_siw, .m_siv, .m_diw, .m_div, .m_cxw, .m_cxv,
+      .m_slin, .m_slin4, .m_l20, .m_spw, .m_spv, .m_siw, .m_siv, .m_diw, .m_div, .m_cxw, .m_cxv,
       .m_tgt, .m_tbad, .m_brlin, .m_cxnz, .m_ataken, .m_aex, .m_dmask, .m_amis, .m_xc, .m_xs,
       .pg(e_pgq), .wp(e_cr0[16]), .e_cpl, .ut_v, .ut_e, .ut_lo, .ut_w, .ut_tv, .ut_tsw,
       .dl_a, .dl_hit, .dl_e, .dl_user, .dl_wr, .dl_okp, .dl_okw, .m_rp, .x_act, .mlp_p_ld, .mlp_s_ld, .mlp_vpn, .lt_v(a_lt_v), .lt_sw(a_lt_sw),
@@ -455,15 +478,15 @@ module tetrium_core #(
 
   tetrium_mem #(.CACHEABLE(CACHEABLE), .WCOMB(WCOMB), .MT_N(MT_N), .MT_BASE(MT_BASE), .MT_MASK(MT_MASK), .MT_TYPE(MT_TYPE)) u_mem (
       .clk, .rst,
-      .ac_row, .ac_row1, .m_valid, .m_uw, .m_sz(m_msz), .m_lin, .m_lin4, .m_tset0, .m_tset1,
+      .ac_row, .ac_row1, .ac_w2, .hold_w, .m_valid, .m_uw, .m_sz(m_msz), .m_lin, .m_lin4, .m_tset0, .m_tset1,
       .m_ppn(m_pppn), .m_pok, .m_pcd(m_ppcd), .m_rp, .pg(e_pgq), .e_st_xp, .m_noacc,
       .hold_e, .flush_e(flush_r), .hold_m, .m_adv,
       .e_st_v, .e_st_a0, .e_st_a1, .e_st_be0, .e_st_be1,
       .w_v, .w_a0, .w_a1, .w_be0, .w_be1, .w_d0, .w_d1, .w_hlo, .w_hhi, .w_wlo, .w_whi,
       .l_st_v, .l_a0, .l_a1, .l_be0, .l_be1, .l_d0, .l_d1,
       .e_st_lin, .e_st_lin4, .e_st_hlo, .e_st_hhi, .e_st_wlo, .e_st_whi,
-      .x_act, .x_lin, .x_lin4, .x_sz, .x_pcd, .x_data, .x_hit, .x_hb, .x_cached, .x_fill, .x_fill_done,
-      .fill_req(dfill_req), .fill_line(dfill_line), .fill_we(df_we), .fill_row(f_row), .fill_hm(f_hm),
+      .x_act, .x_lin, .x_lin4, .x_sz, .x_pcd, .x_data, .x_hit, .x_hb, .x_cached, .x_fill, .x_fill_done, .x_fbg, .x_fsame, .x_tb, .x_cd, .x_fcov, .x_fdat,
+      .fill_req(dfill_req), .fill_line(dfill_line), .fill_cw(dfill_cw), .w_fhold(dc_whold), .fill_we(df_we), .fill_row(f_row), .fill_hm(f_hm),
       .fill_data(f_data), .fill_done(df_done),
       .inv_all, .inv_busy(dc_ibusy), .snp_v(dsn_v), .snp_line(dsn_l),
       .m_data, .m_ldwait, .m_fwd);
@@ -475,14 +498,14 @@ module tetrium_core #(
       .m_ip_next, .m_sreg, .m_rep, .m_as32, .m_os32, .m_pt, .m_ptgt, .m_bid, .m_inj, .m_abr, .m_off,
       .m_spw, .m_spv, .m_siw, .m_siv, .m_diw, .m_div, .m_cxw, .m_cxv,
       .m_tgt, .m_tbad, .m_brlin, .m_cxnz, .m_ataken, .m_aex, .m_dmask, .m_ldm, .m_ld32, .m_ldt0, .m_amis, .m_xc, .m_xs, .m_data, .m_ldwait, .m_fwd,
-      .m_lin, .m_lin4, .m_slin, .m_slin4,
+      .m_lin, .m_lin4, .m_slin, .m_slin4, .m_l20,
       .m_pppn, .m_pok, .m_ppcd, .m_sppn, .m_sok, .m_ucpl, .e_st_xp,
       .mm_flush, .mm_invlpg, .mm_inva, .mm_lpkill, .e_cr3, .tr_we, .tr_sel7, .tr_d, .tr6, .tr7,
       .e_preq, .e_pa, .e_pwr, .e_puser, .e_pcpl3, .e_pdone, .w_ok, .w_err, .w_e, .e_lpp_ld, .e_lps_ld, .x_pcd,
-      .ff_go, .ff_err, .ff_lin, .m_lock, .lk_hold, .e_gdtl, .e_idtl, .e_ldtl, .m_noacc,
-      .x_act, .x_lin, .x_lin4, .x_sz, .x_data, .x_hit, .x_hb, .x_cached, .x_fill, .x_fill_done,
+      .ff_go, .ff_err, .ff_lin, .fw_lin, .f_past, .m_lock, .lk_hold, .e_gdtl, .e_idtl, .e_ldtl, .m_noacc,
+      .x_act, .x_lin, .x_lin4, .x_sz, .x_data, .x_hit, .x_hb, .x_cached, .x_fill, .x_fill_done, .x_fbg, .x_fsame, .x_tb, .x_cd, .x_fcov, .x_fdat,
       .du_req, .du_done, .du_data(rdata32), .l_st_v,
-      .hold_e, .hold_w, .io_ok, .e_cinv, .e_cwb, .c_busy(dc_ibusy || ic_ibusy), .smc_hit, .snp_hit, .e_busy_valid(e_valid), .e_dmask, .ce_push, .ce_pop, .ce_rip, .e_dm_e, .e_byp_m, .e_byp_ok, .e_byp_32, .e_byp_d, .e_st_v, .e_st_a0, .e_st_a1, .e_st_be0, .e_st_be1,
+      .hold_e, .hold_w, .io_ok, .e_cinv, .e_cwb, .c_busy(dc_ibusy || ic_ibusy), .smc_hit, .snp_hit, .a20_chg, .e_busy_valid(e_valid), .e_dmask, .ce_push, .ce_pop, .ce_rip, .e_dm_e, .e_byp_m, .e_byp_ok, .e_byp_32, .e_byp_d, .e_st_v, .e_st_a0, .e_st_a1, .e_st_be0, .e_st_be1,
       .e_gpr, .e_seg, .e_df, .e_t0, .e_byp_t0, .e_idtb, .e_gdtb, .e_ldtb, .e_trb, .e_trl, .e_tss32, .e_ldtw, .a_ssbase, .a_sacc, .e_flags, .e_ip, .e_pm, .e_cpl, .e_csd, .e_iochk, .e_pgq, .e_cr0, .e_sysdbg(dbg_sys),
       .ewh0, .ewh1, .ewv0, .ewv1,
       .esw_en, .esw_r, .esw_k, .esw_base, .esw_lim, .esw_acc, .esw_db, .esw_nul, .edf_en, .edf_v, .ss_snap, .ss_rest,
@@ -497,7 +520,7 @@ module tetrium_core #(
 
   tetrium_wb #(.CACHEABLE(CACHEABLE), .WCOMB(WCOMB), .MT_N(MT_N), .MT_BASE(MT_BASE), .MT_MASK(MT_MASK), .MT_TYPE(MT_TYPE)) u_wb (
       .clk, .rst,
-      .w_v, .w_lin, .w_lin4, .w_sz, .w_data, .w_two, .w_nowr, .hold_w, .ext_hold(smc_hold),
+      .w_v, .w_lin, .w_lin4, .w_sz, .w_data, .w_two, .w_nowr, .hold_w, .ext_hold(smc_hold || dc_whold),
       .w_skip0(nw && w_hlo), .w_skip1(nw && w_hhi),
       .w_a0, .w_a1, .w_be0, .w_be1, .w_d0, .w_d1,
       .l_st_v, .l_a0, .l_a1, .l_be0, .l_be1, .l_d0, .l_d1,
@@ -507,7 +530,7 @@ module tetrium_core #(
       .clk, .rst,
       .sb_v, .sb_adr, .sb_be, .sb_dat, .sb_pop, .wr_busy,
       .if_req, .if_ok(!w_v), .if_line, .if_we, .if_done,
-      .df_req(dfill_req), .df_line(dfill_line), .df_we, .df_done, .f_row, .f_hm, .f_data,
+      .df_req(dfill_req), .df_line(dfill_line), .df_cw(dfill_cw), .df_we, .df_done, .f_row, .f_hm, .f_data,
       .du_req, .du_lin(x_lin), .du_lin4(x_lin4), .du_sz(x_sz), .du_done,
       .pw_req, .pw_we, .pw_lock, .pw_adr, .pw_wdat, .pw_done, .lk_hold, .wb_lock,
       .io_req, .io_we, .io_inta, .io_port, .io_sz, .io_wdata, .io_done, .rdata32,
@@ -527,7 +550,29 @@ module tetrium_core #(
   assign dbg_flags = e_flags;
   assign dbg_cr0   = e_cr0;
   assign dbg_cpl   = e_cpl;
+`ifdef UCOV
+  // microcode coverage: the ROM address of every uop that completes in E (tb: uc_hit)
+  import "DPI-C" function void uc_hit(input int a);
+  logic [ROM_AW:0]   e_upc;
+  always_ff @(posedge clk) if (!hold_e) e_upc <= m_upc;
+  always_ff @(posedge clk) if (!rst && u_exec.complete && e_upc[ROM_AW]) uc_hit(int'(e_upc[ROM_AW-1:0]));
+`endif
 `ifdef SIM
+  // ---------------------------------------------------------------- checks (simulation)
+  // The A stage's speculative copy of the GPRs and DF (updated early by push / pop / string
+  // / loop uops, restored from E on a flush) equals E's once the pipeline behind it has been
+  // empty for 3 cycles (E's register writes reach the A-copy one cycle late).
+  logic [1:0] c_idle;
+  always_ff @(posedge clk) begin
+    if (rst || a_vld_eff || a2_valid || m_valid || e_valid) c_idle <= '0;
+    else if (c_idle != 2'd3) c_idle <= c_idle + 2'd1;
+    if (!rst && c_idle == 2'd3) begin
+      for (int i = 0; i < 8; i++)
+        if (u_agu.g[i] != e_gpr[i*32 +: 32])
+          $fatal(1, "core: A-copy of register %0d is %08x, E has %08x (pipeline empty)", i, u_agu.g[i], e_gpr[i*32 +: 32]);
+      if (u_agu.df != e_df) $fatal(1, "core: A-copy of DF is %0d, E has %0d (pipeline empty)", u_agu.df, e_df);
+    end
+  end
   assign dbg_perf = {
       7'd0,
       ba_we && be_we && pa_v,                    // 24 A BTB training replaced while waiting

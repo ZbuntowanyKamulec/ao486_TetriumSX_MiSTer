@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Copyright (C) 2026 ZbuntowanyKamulec
 //
-// Simulation top: the ao486 SoC (rtl/system.v with Tetrium + the 64-bit L2), clk_sys for
+// Simulation top: the ao486 SoC (rtl/system.v with Tetrium + ram_direct), clk_sys for
 // everything (UART / MPU / audio clocks too) except clk_vga = 2 x clk_sys, MiSTer's PS/2 keyboard device
 // (sys/hps_io.sv ps2_device) driven by the testbench, sound / GUS / UART / MPU stubbed.
 // The testbench (tb_soc.cpp) plays the HPS: DDR3 model, BIOS images, mgmt writes (CMOS,
@@ -78,12 +78,12 @@ module soc_sim (
     output logic [31:0] dbg_gdtb,
     output logic [31:0] dbg_trb,
     output logic [31:0] dbg_sys,          // {TR, LDTR}
-    // CPU <-> L2 (Avalon, 64-bit words): memory checker in the testbench
+    // CPU <-> ram_direct (Avalon, 64-bit words): memory checker in the testbench
     output logic [28:0] dbg_m_addr,
     output logic [63:0] dbg_m_wdata,
     output logic [63:0] dbg_m_rdata,
     output logic [7:0]  dbg_m_be,
-    output logic [3:0]  dbg_m_bc,
+    output logic [4:0]  dbg_m_bc,
     output logic        dbg_m_rd,
     output logic        dbg_m_wr,
     output logic        dbg_m_wait,
@@ -185,11 +185,11 @@ module soc_sim (
   assign dbg_m_wr     = system.mem_write;
   assign dbg_m_wait   = system.mem_waitrequest;
   assign dbg_m_rvalid = system.mem_readdatavalid;
-  assign dbg_retire  = system.ao486.u_cpu.retire && system.ao486.cpu_ce;
+  assign dbg_retire  = system.ao486.u_cpu.u_core.retire && system.ao486.cpu_ce;
   assign dbg_vga_we   = system.vga_write;
   assign dbg_vga_addr = system.vga_address;
   assign dbg_vga_data = system.vga_writedata;
   assign dbg_vga_mode = system.vga_memmode;
-  assign dbg_ip      = system.ao486.u_cpu.dbg_ip;
-  assign dbg_cs      = system.ao486.u_cpu.dbg_seg[31:16];
+  assign dbg_ip      = system.ao486.u_cpu.u_core.dbg_ip;
+  assign dbg_cs      = system.ao486.u_cpu.u_core.dbg_seg[31:16];
 endmodule

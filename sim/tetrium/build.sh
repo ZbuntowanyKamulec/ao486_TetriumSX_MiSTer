@@ -52,7 +52,7 @@ verilator --cc --exe $BUILD -O3 -fno-reorder --threads $TH --savable \
   -I$T/gen -I$T -I$A/soc -I$A/common -DSIM -DBUS_DW=64 "-DUCODE_FILE=\"$UCODE\"" \
   --top-module soc_sim --x-assign fast --x-initial fast \
   -CFLAGS "-O2 $SDLC" -LDFLAGS "$SDLL" \
-  --Mdir $O $CORE rtl/tetrium_ao486.sv rtl/cache/l2_cache.v $SOC $SIMF \
+  --Mdir $O $CORE rtl/tetrium_ao486.sv rtl/cache/ram_direct.v $SOC $SIMF \
   $(realpath $S/tb_soc.cpp) $(realpath $S/ide_hps.cpp) > $O/build.log 2>&1 \
   || { grep -E "%Error" $O/build.log | head -30; tail -5 $O/build.log; exit 1; }
 if [ -n "$WIN" ]; then

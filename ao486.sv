@@ -91,10 +91,6 @@ localparam CONF_STR =
 	"P2-;",
 	"P2OB,RAM Size,256MB,16MB;",
 	"P2oP,D0000h-EFFFFh RAM,Off,On;",
-`ifndef DEBUG
-	"P2-;",
-	"D2P2O[127],L2 Cache,On,Off;",
-`endif
 	"P2-;",
 	"P2OA,USER I/O,MIDI,COM2;",
 	"P2-;",
@@ -291,13 +287,13 @@ pll_cfg pll_cfg
 
 reg [2:0] clk_req;
 reg l1, l2;
-// CPU clock and L2 on status bits of their own (ao486 keeps its CPU Clock / Preset / cache
-// bits; both cores share the AO486 config file). syscfg (software control) keeps ao486's speed
-// index: 0 = full, 3 / 2 / 1 = 1/2, 1/4, 1/8.
+// CPU clock on status bits of its own (ao486 keeps its CPU Clock / Preset / cache bits; both
+// cores share the AO486 config file). No L2 (rtl/cache/ram_direct.v ignores l2_disable).
+// syscfg (software control) keeps ao486's speed index: 0 = full, 3 / 2 / 1 = 1/2, 1/4, 1/8.
 always @(posedge clk_sys) begin
 	clk_req <= {1'b0, syscfg[7] ? syscfg[1:0] : 2'd0 - status[126:125]};
 	l1 <= syscfg[7] ? syscfg[4] : 1'b0;
-	l2 <= syscfg[7] ? syscfg[5] : status[127];
+	l2 <= syscfg[7] & syscfg[5];
 end
 
 reg [2:0] speed;

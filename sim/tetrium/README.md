@@ -1,6 +1,6 @@
 # SoC simulation (Verilator)
 
-The whole SoC (`rtl/system.v` with Tetrium and the L2 cache) with a DDR3 model and the HPS side
+The whole SoC (`rtl/system.v` with Tetrium and `rtl/cache/ram_direct.v`) with a DDR3 model and the HPS side
 (BIOS images, CMOS, floppy, IDE from a .vhd image), and an SDL window for the VGA output and the
 PS/2 keyboard. Sound, GUS, UARTs and MPU-401 are stubs. Needs Verilator 5 (tested with 5.020)
 and SDL2. Run from the repository root.

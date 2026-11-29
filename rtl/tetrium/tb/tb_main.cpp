@@ -29,9 +29,55 @@ static long tstart = 0, tlen = 0, tglob = 0;
 #include <cstdint>
 #include <string>
 #include <vector>
+#include <algorithm>
 #include <map>
 #include <deque>
 #include <map>
+
+#if VM_COVERAGE
+// RTL line / branch coverage (make COV=1): with VCOV_DIR set, written at exit to
+// VCOV_DIR/<pid>.dat (tools/vcov.py merges and reports)
+#include "verilated_cov.h"
+#include <unistd.h>
+static bool vcov_done = false;
+static void vcov_dump() {
+    const char *d = getenv("VCOV_DIR");
+    if (vcov_done || !d) return;
+    vcov_done = true;
+    char fn[1024];
+    snprintf(fn, sizeof fn, "%s/%d.dat", d, (int)getpid());
+    Verilated::defaultContextp()->coveragep()->write(fn);
+}
+#endif
+
+#ifdef UCOV
+// microcode coverage: ROM addresses of the uops that completed in E (tetrium_core.sv uc_hit).
+// With UCOV_DIR set, written at exit to UCOV_DIR/<pid>.txt (tools/ucov.py merges and reports).
+#include <csignal>
+#include <unistd.h>
+static uint8_t ucov[1 << 12];
+extern "C" void uc_hit(int a) { ucov[a & 0xFFF] = 1; }
+static void ucov_dump() {
+    static bool done = false;
+    const char *d = getenv("UCOV_DIR");
+    if (done || !d) return;
+    done = true;
+    char fn[1024];
+    snprintf(fn, sizeof fn, "%s/%d.txt", d, (int)getpid());
+    FILE *f = fopen(fn, "w");
+    if (!f) return;
+    for (int a = 0; a < (1 << 12); a++) if (ucov[a]) fprintf(f, "%x\n", a);
+    fclose(f);
+}
+static void ucov_sig(int s) {
+    ucov_dump();
+#if VM_COVERAGE
+    vcov_dump();
+#endif
+    signal(s, SIG_DFL); raise(s);
+}
+#endif
+
 
 static const int gmap[8] = {0, 2, 3, 1, 8, 9, 10, 11};   // core order AX CX DX BX SP BP SI DI -> test idx
 
@@ -46,6 +92,7 @@ static std::vector<std::pair<uint16_t, uint8_t>> io_log;
 // OUT data, byte by byte in order (port, value): the DUT's I/O write cycles and the model's OUTs,
 // compared as they come (the DUT's write may be on the bus after its instruction retired)
 static std::deque<std::pair<uint16_t, uint8_t>> dut_o, ref_o;
+static bool ref_a20 = true;           // the model's A20 gate (port 92h bit 1)
 // Wishbone data width of the build (make sim BW=64 passes -DBUS_DW to both)
 #ifndef CPU_SIG                                  // processor configuration (tetrium_cfg.svh)
 #define CPU_SIG 0x422
@@ -54,7 +101,7 @@ static std::deque<std::pair<uint16_t, uint8_t>> dut_o, ref_o;
 #define HAS_CPUID 1
 #endif
 #ifndef BUS_DW
-#define BUS_DW 32
+#define BUS_DW 64
 #endif
 static const int BB = BUS_DW / 8;                                   // bytes per beat
 static const int AB = BB == 2 ? 1 : BB == 4 ? 2 : BB == 8 ? 3 : 4;  // wb_adr = byte address >> AB
@@ -194,8 +241,11 @@ struct Sim {
                 for (int b = 0; b < BB; b++) {
                     uint32_t a = (r.adr << AB) + b;
                     // the BIOS alias at the top of the 4 GB (i486 reset: FFFFFFF0) = E0000-FFFFF
+                    // (above the 16 MB of RAM, as 86Box: open bus, reads FF, writes dropped)
+                    bool nomem = a >= (1u << 24) && a < 0xFFFE0000u;
                     a = (a >= 0xFFFE0000u) ? (0xE0000 | (a & 0x1FFFF)) : (a & 0xFFFFFF);
-                    if (r.we) {
+                    if (nomem) { if (!r.we) d[b] = 0xFF; }
+                    else if (r.we) {
                         if (r.sel >> b & 1) {
                             mem[a] = r.dat[b];
                             if (wtrack) wtrack->push_back(a);
@@ -257,7 +307,8 @@ struct Sim {
                 // bytes past the first word: at the second word's (physical) address
                 uint32_t a = (uint32_t)top->dbg_st_lin + k;
                 if ((((uint32_t)top->dbg_st_lin & 3) + k) >= 4) a = ((uint32_t)top->dbg_st_lin4 << 2) + ((((uint32_t)top->dbg_st_lin & 3) + k) & 3);
-                dq.push_back({a & 0xFFFFFF, (uint8_t)(top->dbg_st_data >> (8 * k))});
+                if (a < (1u << 24))         // (no RAM above 16 MB: the model logs no write)
+                    dq.push_back({a, (uint8_t)(top->dbg_st_data >> (8 * k))});
             }
         // page walker: accessed / dirty bit updates (the model logs them too)
         static const bool dtr = getenv("LOCKTRACE") && getenv("LOCKTRACE")[0] == '2';
@@ -265,7 +316,8 @@ struct Sim {
         if (lock && dtr && top->dbg_pw_v) printf("     dut pw [%06x] %08x\n", (uint32_t)top->dbg_pw_adr << 2, (uint32_t)top->dbg_pw_dat);
         if (lock && top->dbg_pw_v)
             for (int k = 0; k < 4; k++)
-                dq.push_back({(((uint32_t)top->dbg_pw_adr << 2) + k) & 0xFFFFFF, (uint8_t)(top->dbg_pw_dat >> (8 * k))});
+                if ((((uint32_t)top->dbg_pw_adr << 2) + k) < (1u << 24))
+                    dq.push_back({((uint32_t)top->dbg_pw_adr << 2) + k, (uint8_t)(top->dbg_pw_dat >> (8 * k))});
         top->clk = 1; top->eval();
         if (top->dbg_nmi_ack) { nmi_new = true; n_nmi++; nmi_ecx = top->dbg_gpr[1]; }
 #ifdef TRACE
@@ -680,8 +732,28 @@ static void run_lock(Sim &S, const std::string &fn, int lat, int rnd, long irq) 
     bool rd32 = rpm && strchr("DWQY", mg[3]);                   // ... in a 32-bit code segment
     int rring = !rpm ? 0 : strchr("UW", mg[3]) ? 3 : strchr("PQ", mg[3]) ? 2 : strchr("XY", mg[3]) ? 1 : 0;   // ... at a ring
     bool rv86 = rpm && mg[3] == 'V';                            // ... in V86 mode
-    bool rprog = (n == 4) && (!memcmp(mg, "R386", 4) || rpm);
-    if (rprog) {
+    // 'RST1' (tests/rstate.py, the random-state fuzzer): u32 seed, nretire, flags (bit 0: paging),
+    //   cpte_lo, cpte_hi (physical range of the code pages' PTEs), nchunks, nchunks x (u32 addr,
+    //   len, bytes); 16 MB of pseudo-random bytes from the seed, the chunks, real mode at 0100:0000
+    const bool rst = (n == 4) && !memcmp(mg, "RST1", 4);
+    uint32_t rst_fl = 0, cpte_lo = 0, cpte_hi = 0;
+    std::vector<std::pair<uint32_t, std::vector<uint8_t>>> rst_ch;
+    bool rprog = (n == 4) && (!memcmp(mg, "R386", 4) || rpm || rst);
+    if (rst) {
+        uint32_t nch = 0;
+        bool okh = fread(&seed, 4, 1, f) == 1 && fread(&nret, 4, 1, f) == 1 && fread(&rst_fl, 4, 1, f) == 1 &&
+                   fread(&cpte_lo, 4, 1, f) == 1 && fread(&cpte_hi, 4, 1, f) == 1 && fread(&nch, 4, 1, f) == 1;
+        for (uint32_t k = 0; okh && k < nch; k++) {
+            uint32_t ca = 0, cl = 0;
+            okh = fread(&ca, 4, 1, f) == 1 && fread(&cl, 4, 1, f) == 1 && ca + (uint64_t)cl <= sizeof(mem);
+            if (!okh) break;
+            rst_ch.push_back({ca, std::vector<uint8_t>(cl)});
+            okh = fread(rst_ch.back().second.data(), 1, cl, f) == cl;
+        }
+        if (!okh) { printf("%s LOADERR\n", name.c_str()); fclose(f); return; }
+        if (lock_nret > 0) nret = lock_nret;
+        sg0[0] = sg0[2] = sg0[3] = 0; sg0[1] = 0x0100; eip0 = 0; gp0[4] = 0;
+    } else if (rprog) {
         bool okh = fread(&seed, 4, 1, f) == 1 && fread(&nret, 4, 1, f) == 1 && fread(gp0, 4, 8, f) == 8 &&
                    fread(sg0, 2, 6, f) == 6 && fread(&eip0, 4, 1, f) == 1 && fread(&efl0, 4, 1, f) == 1 &&
                    fread(ivt, 2, 256, f) == 256 && fread(img, 1, sizeof(img), f) == sizeof(img);
@@ -697,16 +769,23 @@ static void run_lock(Sim &S, const std::string &fn, int lat, int rnd, long irq) 
         // the model's OUT: port 92h bit 1 = A20 gate, as on the DUT bus (86Box's own port 92
         // handler also recalculates the mask from inside the instruction)
         static const ref_io_t lio = { nullptr, [](uint16_t port, int size, uint32_t val) {
-            for (int i = 0; i < size; i++) ref_o.push_back({(uint16_t)(port + i), (uint8_t)(val >> (8 * i))});
-            if (port == 0x92) ref_set_a20(val & 2); } };
+            for (int i = 0; i < size; i++) {
+                ref_o.push_back({(uint16_t)(port + i), (uint8_t)(val >> (8 * i))});
+                // (any byte of the OUT: a word / dword at 91h writes 92h too)
+                if ((uint16_t)(port + i) == 0x92) { ref_a20 = (val >> (8 * i)) & 2; ref_set_a20(ref_a20); }
+            } } };
         if (ref_init(16384, &lio)) { printf("%s REFERR\n", name.c_str()); return; }
         ref_config(CPU_SIG, HAS_CPUID, 1);
         inited = true;
     }
     const uint64_t ref_cyc0 = ref_cycles();
     // DUT
-    memset(mem, 0, MEM1M + 0x10000);
-    if (rprog) {
+    memset(mem, 0, rst ? sizeof(mem) : MEM1M + 0x10000);
+    if (rst) {
+        uint32_t x = seed * 2654435761u + 12345;
+        for (uint32_t a = 0; a < sizeof(mem); a++) { x ^= x << 13; x ^= x >> 17; x ^= x << 5; mem[a] = x >> 11; }
+        for (auto &c : rst_ch) memcpy(mem + c.first, c.second.data(), c.second.size());
+    } else if (rprog) {
         // pseudo-random data everywhere, the code segment, IVT -> handlers in the code segment
         uint32_t x = seed * 2654435761u + 12345;
         for (uint32_t a = 0x400; a < MEM1M; a++) { x ^= x << 13; x ^= x >> 17; x ^= x << 5; mem[a] = x >> 11; }
@@ -740,9 +819,9 @@ static void run_lock(Sim &S, const std::string &fn, int lat, int rnd, long irq) 
     S.top->sstep = lock_step; S.top->stop_req = 0;
     // model: same image, A20 enabled on both sides
     ref_reset();
-    ref_set_a20(1);
+    ref_set_a20(1); ref_a20 = true;
     uint8_t *rram = ref_ram();
-    memset(rram, 0, ref_ram_size()); memcpy(rram, mem, MEM1M + 0x10000);
+    memset(rram, 0, ref_ram_size()); memcpy(rram, mem, rst ? std::min((size_t)ref_ram_size(), sizeof(mem)) : MEM1M + 0x10000);
     ref_state_t rs;
     memset(&rs, 0, sizeof(rs));
     for (int k = 0; k < 8; k++) rs.gpr[k] = gp0[k];
@@ -754,10 +833,22 @@ static void run_lock(Sim &S, const std::string &fn, int lat, int rnd, long irq) 
     ref_wlog_clear();
 
     std::deque<RefWr> rq;
-    std::map<uint32_t, uint8_t> loose;            // PTE bytes written by one side only so far (see RefWr)
+    std::map<uint32_t, uint8_t> loose;
+    // (RST1 with paging: the physical address of the PTE of a linear page, from the model's tables)
+    auto rst_pte = [&](uint32_t cr3, uint32_t pg) {
+        uint32_t pa = ((cr3 & ~0xFFFu) + (pg >> 10) * 4) & 0xFFFFFF, pde;
+        memcpy(&pde, rram + pa, 4);
+        return ((pde & ~0xFFFu) + (pg & 0x3FF) * 4) & 0xFFFFFF;
+    };            // PTE bytes written by one side only so far (see RefWr)
     long ins = 0, nmis = 0, hist[256] = {0};
     bool trap_pending = false, ss_pending = false, done = false;
+    uint32_t um_hold = 0;          // undefined flags of an instruction after MOV / POP SS stepped later (a trap)
     bool ustop = false;            // stopped at an undefined 16-bit SHLD / SHRD (see below)
+    bool nwstop = false;           // stopped at paging with CR0.NW = 1 (see below)
+    bool smcstop = false;          // stopped at code written since the last transfer (see below)
+    std::vector<std::pair<uint32_t, uint32_t>> smc_w;   // (bytes the model wrote since the last transfer, writer's EIP)
+    uint32_t smc_pcs = ~0u, smc_peip = 0;
+    bool a20stop = false;          // stopped at A20 masked in protected mode (see below)
     bool shut_done = false;
     uint32_t dip_last = 0;
     // a delivery the DUT follows with a debug trap (data breakpoint / T bit): the model ran
@@ -775,11 +866,17 @@ static void run_lock(Sim &S, const std::string &fn, int lat, int rnd, long irq) 
         // delivery's, say): its own delivery is the next injected retire)
         if (S.nmi_new) { S.nmi_seen = true; S.nmi_new = false; }
         S.tick();
-        // a hang: nothing retired for 200k cycles (not halted)
-        if (S.top->retire) last_ret = S.cyc;
+        // a hang: nothing retired for 200k cycles (not halted); a REP string instruction's
+        // progress (ECX / ESI / EDI changing) counts too: with CR0.CD = 1 and slow bus cycles a
+        // long one takes longer than that
+        static uint32_t prog_q = 0;
+        const uint32_t prog = (uint32_t)S.top->dbg_gpr[1] ^ (uint32_t)S.top->dbg_gpr[6] * 3 ^ (uint32_t)S.top->dbg_gpr[7] * 5;
+        if (S.top->retire || prog != prog_q) last_ret = S.cyc;
+        prog_q = prog;
+        if (S.top->retire) {}
         else if (!S.top->halted && S.cyc - last_ret > 200000) {
-            printf("%-12s HANG at cycle %ld after %ld instructions: ip=%08x cs=%04x\n", name.c_str(), S.cyc, ins,
-                   (uint32_t)S.top->dbg_ip, (unsigned)(S.top->dbg_seg[0] >> 16));
+            printf("%-12s HANG at cycle %ld after %ld instructions: ip=%08x cs=%04x ecx=%08x esi=%08x edi=%08x\n", name.c_str(), S.cyc, ins,
+                   (uint32_t)S.top->dbg_ip, (unsigned)(S.top->dbg_seg[0] >> 16), (uint32_t)S.top->dbg_gpr[1], (uint32_t)S.top->dbg_gpr[6], (uint32_t)S.top->dbg_gpr[7]);
             break;
         }
         if (S.top->retire) {
@@ -799,10 +896,14 @@ static void run_lock(Sim &S, const std::string &fn, int lat, int rnd, long irq) 
             uint32_t dlin = (pre.seg[REF_CS].base + (ss_pending ? prev_dip : pre.eip)) & 0xFFFFF;
             (void)dlin;
             for (int k = 0; k < 16; k++) dib[k] = rram[ref_phys(pre.seg[REF_CS].base + (ss_pending ? prev_dip : pre.eip) + k) & 0xFFFFFF];
+            uint8_t sib[16];               // (the bytes at the DUT's previous next IP)
+            for (int k = 0; k < 16; k++) sib[k] = rram[ref_phys(pre.seg[REF_CS].base + prev_dip + k) & 0xFFFFFF];
+            const uint32_t odip = prev_dip;     // (the DUT next IP of the previous retire: a trap-deferred instruction ends there)
             prev_dip = dip;
             uint32_t um = 0;
             int r = 0;
             bool skip = false;
+            bool ins_stepped = !inj;       // (the model steps the instruction at ib now: also a trap after it)
             static const bool ltrace = getenv("LOCKTRACE") != nullptr;
             if (ltrace)
                 printf("  %ld %04x:%04x [%02x %02x %02x %02x %02x %02x]%s c=%ld\n", ins + 1, pre.seg[REF_CS].sel, pre.eip,
@@ -830,23 +931,40 @@ static void run_lock(Sim &S, const std::string &fn, int lat, int rnd, long irq) 
                 if (S.top->dbg_ret_dbt) { model_ahead = true; skip = true; }
             } else if (!inj && ((pre.eflags & 0x100) || S.top->dbg_ret_dbt)) {
                 // (single step, a data breakpoint)
+                // (the instruction after MOV / POP SS: the model steps it with them and the trap;
+                //  its bytes are only known here: a second retire with a trap pending, or one
+                //  after an MOV / POP SS without a trap)
+                if (trap_pending) um_hold |= undef_flags(sib);
+                if (ss_pending) { um_hold |= undef_flags(dib); ss_pending = false; }
                 trap_pending = true; skip = true;      // the model steps instruction + trap together
             } else if (!inj && ss_shadow(dib)) {
                 // the model steps MOV / POP SS and the next instruction together (a chain of
                 // them: the DUT's instruction is at its previous next IP)
-                ss_pending = true; skip = true;
+                skip = true;
+                // (a trap held since the MOV / POP SS (TF, a data breakpoint): this retire is the
+                //  instruction after it, which the model steps with them at the trap)
+                if (trap_pending) um_hold |= undef_flags(sib);
+                else ss_pending = true;
             } else {
                 const bool was_trap = trap_pending && inj;     // (a trap after an instruction the model steps now)
-                if (was_trap) trap_pending = false;
-                ss_pending = false;
+                if (was_trap) { trap_pending = false; ins_stepped = true; }
+                // (after MOV / POP SS the model steps the next instruction too: its undefined flags)
+                const uint32_t um_ss = (ss_pending ? undef_flags(dib) : 0) | um_hold;
+                ss_pending = false; um_hold = 0;
                 um = inj && !was_trap && !(pre.eflags & 0x100) ? 0 : undef_flags(ib);
                 if (!inj) um = undef_flags(ib);
+                um |= um_ss;
                 r = ref_step();
                 if (inj && S.top->dbg_ret_dbt) { model_ahead = true; skip = true; }
             }
             ins++;
+            static const bool ldbg = getenv("LOCKDBG") != nullptr;      // (the retire branch taken)
+            if (ldbg) printf("     dbg: inj=%d skip=%d tf=%d dbt=%d trap_p=%d ss_p=%d um=%05x um_hold=%05x sib=%02x dib=%02x\n", (int)inj, (int)skip,
+                                          !!(pre.eflags & 0x100), (int)S.top->dbg_ret_dbt, (int)trap_pending, (int)ss_pending, um, um_hold, sib[0], dib[0]);
             if (!skip) {
                 int nw; const ref_wr_t *wl = ref_wlog(&nw);
+                std::vector<uint32_t> wq_smc;
+                for (int k = 0; k < nw; k++) wq_smc.push_back(wl[k].addr & 0xFFFFFF);
                 if (ltrace && getenv("LOCKTRACE")[0] == '2')
                     for (int k = 0; k < nw; k++) printf("     ref wr [%06x]=%02x\n", wl[k].addr, wl[k].val);
                 long npg = -1;
@@ -857,11 +975,32 @@ static void run_lock(Sim &S, const std::string &fn, int lat, int rnd, long irq) 
                 for (int k = 0; k < nw; k++) {
                     uint32_t a = wl[k].addr & 0xFFFFFF;
                     if (rpg && npg >= 0 && a >= 0x8E000 && a < 0x8F000 && (long)((a - 0x8E000) >> 2) == npg) loose[a] = wl[k].val;
+                    else if (rst && (rst_fl & 1) && npg >= 0 && (a & ~3u) == rst_pte(pre.creg3, (uint32_t)npg)) loose[a] = wl[k].val;
                     else rq.push_back({a, wl[k].val, ins, npg});
                 }
                 ref_wlog_clear();
                 ref_state_t post;
                 ref_get(&post);
+                // self-modifying code without a jump: the 486 runs the bytes it has prefetched
+                // (up to 32 ahead; the SDM asks for a jump after the store), the model the new
+                // ones; an instruction written since the last control transfer is noted here
+                bool smc_hit = false;
+                {
+                    const bool seq = !inj && pre.seg[REF_CS].sel == smc_pcs && pre.eip - smc_peip - 1 < 15u;
+                    if (!seq) smc_w.clear();
+                    if (rprog && !inj && !smc_w.empty()) {
+                        uint32_t L = post.eip - pre.eip;
+                        if (L - 1 >= 15u) L = 15;
+                        for (uint32_t k = 0; k < L && !smc_hit; k++) {
+                            const uint32_t pa = ref_phys(pre.seg[REF_CS].base + pre.eip + k) & 0xFFFFFF;
+                            for (const auto &w : smc_w)                // (within the 486's 32-byte queue)
+                                if (w.first == pa && pre.eip - w.second <= 32u) { smc_hit = true; break; }
+                        }
+                    }
+                    for (const auto &w : wq_smc) smc_w.push_back({w, pre.eip});
+                    if (smc_w.size() > 512) smc_w.erase(smc_w.begin(), smc_w.begin() + (smc_w.size() - 512));
+                    smc_pcs = pre.seg[REF_CS].sel; smc_peip = pre.eip;
+                }
                 if (r & REF_STEP_HALT) post.eip++;         // the model stays on the HLT
                 char buf[600]; int bl = 0; buf[0] = 0;
                 // registers
@@ -928,7 +1067,8 @@ static void run_lock(Sim &S, const std::string &fn, int lat, int rnd, long irq) 
                         // after the code) the model has not fetched from yet (an interrupt came first,
                         // or the prefetch ran past the instruction's page): the PTE as the model has it
                         // with A set; the model takes it over (it would set A itself later)
-                        if (rpg && d.first >= 0x8E000 + 0x10 * 4 && d.first < 0x8E000 + 0x21 * 4 &&
+                        if (((rpg && d.first >= 0x8E000 + 0x10 * 4 && d.first < 0x8E000 + 0x21 * 4) ||
+                             (rst && d.first >= cpte_lo && d.first < cpte_hi)) &&
                             d.second == (rram[d.first] | ((d.first & 3) ? 0 : 0x20))) {
                             rram[d.first] = d.second; S.dq.pop_front(); continue;
                         }
@@ -939,7 +1079,15 @@ static void run_lock(Sim &S, const std::string &fn, int lat, int rnd, long irq) 
                     }
                     // the FLAGS image of a trap (TF) taken after the instruction: its undefined flags
                     if (um && inj && it->val != d.second) {
-                        uint32_t k = (d.first - (post.gpr[4] + 8)) & 0xFFFFF;
+                        // (at ESP + 8, or ESP + 12 after an error code: 32-bit frames; through the
+                        //  handler's SS base, a 16-bit stack's wrap and the page tables)
+                        const bool ssb = (post.seg[REF_SS].attr >> 10) & 1;
+                        auto fr = [&](uint32_t o) {
+                            const uint32_t e = ssb ? post.gpr[4] + o : (post.gpr[4] + o) & 0xFFFF;
+                            return ref_phys(post.seg[REF_SS].base + e) & 0xFFFFFF;
+                        };
+                        uint32_t k = (d.first - fr(8)) & 0xFFFFFF;
+                        if (k >= 2) { k = (d.first - fr(12)) & 0xFFFFFF; }
                         if (k < 2 && !((it->val ^ d.second) & ~(um >> (8 * k)) & 0xFF)) { it->val = d.second; rram[it->addr] = d.second; }
                     }
                     if (it->val != d.second && bl < 400)
@@ -958,19 +1106,34 @@ static void run_lock(Sim &S, const std::string &fn, int lat, int rnd, long irq) 
                                        dut_o.front().second, ref_o.front().first, ref_o.front().second);
                     dut_o.pop_front(); ref_o.pop_front();
                 }
+                static bool shx_u_prev = false;
                 // a 16-bit SHLD / SHRD by 17-31 (in a random program reached mid-instruction, e.g. through
                 // a return address the program overwrote): the result is undefined (Tetrium gives the
                 // Pentium pattern, 86Box another); the run stops there and counts as passed
-                if (bl && rprog && !inj) {
+                // (its store is compared at the next retire: also right after one, e.g. an interrupt)
+                bool shx_u = false;
+                if (rprog && ins_stepped) {
                     int o = 0, p66 = 0;
                     while (o < 13 && (ib[o] == 0x26 || ib[o] == 0x2E || ib[o] == 0x36 || ib[o] == 0x3E || ib[o] == 0xF2 ||
                                       ib[o] == 0xF3 || ib[o] == 0xF0 || (ib[o] >= 0x64 && ib[o] <= 0x67))) { p66 ^= (ib[o] == 0x66); o++; }
                     const int csd = (pre.seg[REF_CS].attr >> 10) & 1;
                     if (!(csd ^ p66) && ib[o] == 0x0F && (ib[o + 1] & 0xF6) == 0xA4) {
-                        const int cnt = (ib[o + 1] & 1) ? (pre.gpr[1] & 31) : (ib[(dip - pre.eip - 1) & 15] & 31);
-                        if (cnt > 16) { ustop = true; done = true; bl = 0; }
+                        const uint32_t nip = inj ? odip : dip;   // (injected: a trap after it, dip = the handler)
+                        const int cnt = (ib[o + 1] & 1) ? (pre.gpr[1] & 31) : (ib[(nip - pre.eip - 1) & 15] & 31);
+                        shx_u = cnt > 16;
                     }
                 }
+                if (bl && rprog && (shx_u || shx_u_prev)) { ustop = true; done = true; bl = 0; }
+                if (bl && smc_hit) { smcstop = true; done = true; bl = 0; dut_o.clear(); ref_o.clear(); }
+                // paging with CR0.NW = 1 (random code wrote CR0): write hits stay in the cache and
+                // the walker reads memory, a known difference (README); the run stops there, passed
+                if (rprog && !bl && ((post.creg0 & 0xA0000000u) == 0xA0000000u)) { nwstop = true; done = true; }
+                // A20 masked (port 92h) in protected mode: undefined on the 486 (datasheet, A20M#:
+                // "should be asserted only when the processor is in real mode"; an asynchronous
+                // input), e.g. a REP OUTSB to 92h that the model runs one iteration at a time
+                // and fetches again through the new mask: the run stops there, passed
+                if (rprog && !ref_a20 && ((pre.creg0 | post.creg0) & 1)) { a20stop = true; done = true; bl = 0; dut_o.clear(); ref_o.clear(); }
+                shx_u_prev = shx_u;
                 if (bl) {
                     nmis++;
                     int oi = 0;
@@ -985,7 +1148,7 @@ static void run_lock(Sim &S, const std::string &fn, int lat, int rnd, long irq) 
                         printf("  pre:");
                         for (int k = 0; k < 8; k++) printf(" %s=%08x", GN[k], pre.gpr[k]);
                         for (int k = 0; k < 6; k++) printf(" %s=%04x", SN[k], pre.seg[k].sel);
-                        printf(" fl=%04x\n", pre.eflags & 0xFFFF);
+                        printf(" fl=%04x cs.base=%08x cr2 after=%08x\n", pre.eflags & 0xFFFF, pre.seg[REF_CS].base, post.creg2);
                     }
                     if (getenv("LOCKDBG")) {
                         printf("  pre: ax=%04x cx=%04x dx=%04x bx=%04x sp=%04x bp=%04x si=%04x di=%04x ds=%04x es=%04x ss=%04x fl=%04x\n",
@@ -1023,10 +1186,12 @@ static void run_lock(Sim &S, const std::string &fn, int lat, int rnd, long irq) 
                     nmis++;
                 }
             }
-            // (with LOCKNMI an NMI wakes a HLT: done once halted for two NMI periods)
-            if (++idle > (S.nmi_per ? 2 * S.nmi_per : 2)) done = true;
-        } else if (S.nmi_per) { idle = 0; shut_done = false; }
-        if (rprog && ins >= (long)nret) done = true;
+            // (with LOCKNMI an NMI wakes a HLT, with -i INTR (IF set): done once halted for two
+            //  NMI / INTR periods)
+            if (++idle > std::max(2L, 2 * std::max((long)S.nmi_per, (long)S.irq_per))) done = true;
+        } else if (S.nmi_per || S.irq_per) { idle = 0; shut_done = false; }
+        // (not between an instruction and its held trap / MOV / POP SS pair: the model steps them together)
+        if (rprog && ins >= (long)nret && !trap_pending && !ss_pending) done = true;
     }
     // final memory image (a random program is stopped mid-flight: its stores were compared above)
     long md = 0; uint32_t ma = 0;
@@ -1072,7 +1237,7 @@ static void run_lock(Sim &S, const std::string &fn, int lat, int rnd, long irq) 
     if (!nmis && done && !md)
         printf("%-12s LOCK OK insns=%ld cycles=%ld ipc=%.3f ref486=%llu%s\n", name.c_str(), ins, S.cyc, (double)ins / S.cyc,
                (unsigned long long)(ref_cycles() - ref_cyc0), (std::string(irq ? " irqs=" + std::to_string(S.n_inta) : "") + (S.nmi_per ? " nmis=" + std::to_string(S.n_nmi) : "") +
-               (ustop ? " (stopped at an undefined 16-bit SHLD / SHRD)" : "")).c_str());
+               (ustop ? " (stopped at an undefined 16-bit SHLD / SHRD)" : nwstop ? " (stopped at paging with CR0.NW = 1)" : smcstop ? " (stopped at code written since the last jump)" : a20stop ? " (stopped at A20 masked in protected mode)" : "")).c_str());
     else {
         printf("%-12s LOCK MISMATCH n=%ld%s first: %s", name.c_str(), nmis, done ? "" : (nmis ? "" : " TIMEOUT"), first);
     if (!done && !nmis) printf(" (insns=%ld cycles=%ld)\n", ins, S.cyc);
@@ -1089,6 +1254,13 @@ static void run_lock(Sim &S, const std::string &fn, int lat, int rnd, long irq) 
 
 int main(int argc, char **argv) {
     Verilated::commandArgs(argc, argv);
+#ifdef UCOV
+    atexit(ucov_dump);                   // (also $fatal / exit paths)
+    signal(SIGTERM, ucov_sig); signal(SIGINT, ucov_sig);
+#endif
+#if VM_COVERAGE
+    atexit(vcov_dump);                   // (exit paths; the model is never freed before them)
+#endif
     std::vector<std::string> files;
     long irq = 0;
     int verbose = 0, maxn = 1 << 30, lat = 1, showf = 3, trace = 0, bmode = 0, check = 1, kmode = 0, rndbus = 0;
@@ -1142,6 +1314,9 @@ int main(int argc, char **argv) {
     if (!bmode && !kmode && files.size() > 1) printf("TOTAL %ld/%ld\n", tp, tt);
 #ifdef TRACE
     if (tfp) tfp->close();
+#endif
+#if VM_COVERAGE
+    vcov_dump();                         // (the counters live in the model: before delete)
 #endif
     delete S.top;
     return 0;

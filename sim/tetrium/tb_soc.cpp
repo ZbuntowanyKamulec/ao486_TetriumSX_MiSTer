@@ -30,13 +30,17 @@ double sc_time_stamp() { return (double)cyc; }   // no weak default on MinGW
 #endif
 static bool trace_ip = false;
 bool trace_ide = false;          // -ide: IDE port I/O, controller requests and HPS replies
-static uint8_t vga_shadow[0x20000];     // bytes as written on the L2 -> VGA bus
+static uint8_t vga_shadow[0x20000];     // bytes as written on the ram_direct -> VGA bus
 
 // ---------------------------------------------------------------- DDR3 model (64-bit words)
 static const uint32_t DDR_WORDS = 1u << 25;    // 256 MB
 static std::vector<uint64_t> ddr(DDR_WORDS, 0);
-static int ddr_lat = 4;
-struct DdrRd { uint32_t a; int left; uint64_t t; bool act; } drd = {0, 0, 0, false};
+static int ddr_lat = 4; static double lat_ns = 120;
+// reads: up to two bursts queued (BUSY with two); a burst's first beat comes ddr_lat cycles after
+// its request, and not before the previous burst's last beat (same DRAM row: back to back)
+struct DdrRd { uint32_t a; int left; uint64_t t; };
+static std::deque<DdrRd> drq;
+static struct { uint32_t a; int left; uint64_t t; bool act; } drd = {0, 0, 0, false};   // state file layout (saved idle)
 
 static void ddr_poke(uint32_t a, uint8_t v) {
     uint64_t &w = ddr[(a >> 3) & (DDR_WORDS - 1)];
@@ -46,28 +50,34 @@ static void ddr_poke(uint32_t a, uint8_t v) {
 static uint8_t ddr_peek(uint32_t a) { return ddr[(a >> 3) & (DDR_WORDS - 1)] >> ((a & 7) * 8); }
 
 // ---------------------------------------------------------------- clocking
-static bool acc_rd, acc_wr;
+static bool acc_rd, acc_wr; static uint32_t acc_a; static uint64_t acc_d; static uint8_t acc_be; static int acc_bc;
 static void mchk_pre();
-static void ddr_pre() {                 // before the edge: what the L2 hands over at it
+static void ddr_pre() {                 // before the edge: what ram_direct hands over at it
     acc_rd = top->DDRAM_RD && !top->DDRAM_BUSY;
     acc_wr = top->DDRAM_WE && !top->DDRAM_BUSY;
+    acc_a = top->DDRAM_ADDR; acc_d = top->DDRAM_DIN; acc_be = top->DDRAM_BE; acc_bc = top->DDRAM_BURSTCNT;   // as sampled at the edge
     mchk_pre();
 }
 static void ddr_post() {                // after the edge: model state and next-cycle inputs
     if (acc_wr) {
-        uint64_t &w = ddr[top->DDRAM_ADDR & (DDR_WORDS - 1)];
+        uint64_t &w = ddr[acc_a & (DDR_WORDS - 1)];
         for (int b = 0; b < 8; b++)
-            if (top->DDRAM_BE >> b & 1) w = (w & ~(0xFFull << (8 * b))) | (top->DDRAM_DIN & (0xFFull << (8 * b)));
+            if (acc_be >> b & 1) w = (w & ~(0xFFull << (8 * b))) | (acc_d & (0xFFull << (8 * b)));
     }
-    if (acc_rd) drd = {(uint32_t)top->DDRAM_ADDR, (int)top->DDRAM_BURSTCNT, cyc + ddr_lat, true};
+    if (acc_wr && !drq.empty()) { fprintf(stderr, "DDR model: write accepted with reads outstanding\n"); exit(1); }
+    if (acc_rd) drq.push_back({acc_a, acc_bc, cyc + ddr_lat});
     top->DDRAM_DOUT_READY = 0;
-    if (drd.act && cyc >= drd.t) {
-        top->DDRAM_DOUT = ddr[drd.a & (DDR_WORDS - 1)];
+    if (!drq.empty() && cyc >= drq.front().t) {
+        DdrRd &d = drq.front();
+        top->DDRAM_DOUT = ddr[d.a & (DDR_WORDS - 1)];
         top->DDRAM_DOUT_READY = 1;
-        drd.a++;
-        if (--drd.left <= 0) drd.act = false;
+        d.a++;
+        if (--d.left <= 0) {
+            drq.pop_front();
+            if (!drq.empty() && drq.front().t <= cyc) drq.front().t = cyc + 1;
+        }
     }
-    top->DDRAM_BUSY = drd.act;
+    top->DDRAM_BUSY = drq.size() >= 2;
 }
 
 // ---------------------------------------------------------------- video capture + window
@@ -323,7 +333,7 @@ static bool state_load(const std::string &fn) {
     is >> *top;
     is.read(&cyc, 8); is.read(&nret, 8);
     is.read(ddr.data(), ddr.size() * 8);
-    is.read(&drd, sizeof drd);
+    is.read(&drd, sizeof drd); drq.clear();
     is.read(vga_shadow, sizeof vga_shadow);
     get_q(is, kbd_out); get_q(is, ms_out);
     is.read(&kbd_cmd, sizeof kbd_cmd); is.read(&ms_cmd, 1); is.read(&ms_byte, 1);
@@ -363,7 +373,7 @@ static void type_text(const std::string &t) {
     }
 }
 // ---------------------------------------------------------------- memory checker
-// Reference copy of RAM (below A0000h and 1-16 MB) kept from the writes the L2 accepts
+// Reference copy of RAM (below A0000h and 1-16 MB) kept from the writes ram_direct accepts
 // (CPU and ISA DMA), compared with every read beat the L2 returns.
 static std::vector<uint8_t> refm;
 static std::deque<std::pair<uint32_t, int>> mrq;     // accepted reads: word address, beats
@@ -385,7 +395,8 @@ static void mchk_edge(bool acc_r, bool acc_w, uint32_t addr, uint64_t wd, uint8_
 static void mchk_rvalid(uint64_t rd) {
     if (mrq.empty()) { if (mchk_bad++ < 20) printf("MEMCHK: read data without a request at %llu\n", (unsigned long long)cyc); return; }
     uint32_t wa = mrq.front().first;
-    if (--mrq.front().second == 0) mrq.pop_front(); else mrq.front().first++;
+    // (line fills: 16 words, from the requested one wrapping around the 128-byte line)
+    if (--mrq.front().second == 0) mrq.pop_front(); else mrq.front().first = (wa & ~15u) | ((wa + 1) & 15u);
     mchk_n++;
     for (int b = 0; b < 8; b++) {
         uint32_t a = wa * 8 + b;
@@ -511,7 +522,7 @@ int main(int argc, char **argv) {
         else if (a == "-mhz" && i + 1 < argc) mhz = atof(argv[++i]);
         else if (a == "-cdiv" && i + 1 < argc) cdiv = atoi(argv[++i]) & 3;
         else if (a == "-cdivsw" && i + 1 < argc) cdivsw = atoll(argv[++i]);
-        else if (a == "-lat" && i + 1 < argc) ddr_lat = 0;   // set below from ns
+        else if (a == "-lat" && i + 1 < argc) lat_ns = atof(argv[++i]);
         else if (a == "-cycles" && i + 1 < argc) maxcyc = atoll(argv[++i]);
         else if (a == "-nowin") win = false;
         else if (a == "-trace") trace_ip = true;
@@ -530,7 +541,7 @@ int main(int argc, char **argv) {
         }
     }
     mhz_g = mhz;
-    ddr_lat = (int)(120e-9 * mhz * 1e6 + 0.999);       // ~120 ns first-word latency
+    ddr_lat = (int)(lat_ns * 1e-9 * mhz * 1e6 + 0.999);  // first-word latency (default ~120 ns)
     top = new Vsoc_sim;
     top->clock_rate = (uint32_t)(mhz * 1e6);
     top->cpu_clk_div = cdiv;
@@ -569,7 +580,7 @@ int main(int argc, char **argv) {
                 if (ea >= 0 && t >= ea) { for (uint8_t b : {0x5A, 0xF0, 0x5A}) kbd_out.push_back(b); printf("[Enter at %.2f s]\n", t); ea = -1; }
             for (auto &ta : type_at)
                 if (ta.first >= 0 && t >= ta.first) { type_text(ta.second); printf("[typed at %.2f s]\n", t); ta.first = -1; }
-            if (save_t >= 0 && t >= save_t && !drd.act && kbd_out.empty() && ms_out.empty() && ide_hps_idle()
+            if (save_t >= 0 && t >= save_t && drq.empty() && kbd_out.empty() && ms_out.empty() && ide_hps_idle()
                 && !top->ide0_request) { state_save(save_fn); save_t = -1; }
             static double next_shot = 0;
             if (shot_every > 0 && t >= next_shot) { next_shot = t + shot_every; save_ppm("live.ppm"); }
