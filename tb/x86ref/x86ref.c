@@ -74,17 +74,24 @@ rom_rl(uint32_t addr, void *priv)
 #define WLOG_MAX (1 << 20)
 static ref_wr_t wlog[WLOG_MAX];
 static uint8_t  wlog_old[WLOG_MAX];    /* the byte overwritten (undo of a step) */
+static uint8_t  wlog_ad[WLOG_MAX];     /* a PDE / PTE accessed / dirty update */
 static int      wlog_n;
 
 static inline void
-wr8(uint32_t addr, uint8_t val)
+wr8x(uint32_t addr, uint8_t val, int ad)
 {
     if (wlog_n < WLOG_MAX) {
         wlog[wlog_n].addr  = addr;
         wlog[wlog_n].val   = val;
+        wlog_ad[wlog_n]    = ad;
         wlog_old[wlog_n++] = ram[addr];
     }
     ram[addr] = val;
+}
+static inline void
+wr8(uint32_t addr, uint8_t val)
+{
+    wr8x(addr, val, 0);
 }
 /* RAM write handlers that never enter the write lookup cache, so every
    store of the interpreter comes through here */
@@ -115,7 +122,7 @@ static void
 ref_ad(uint32_t addr, uint32_t val)
 {
     for (int i = 0; i < 4; i++)
-        wr8(addr + i, (val >> (8 * i)) & 0xff);
+        wr8x(addr + i, (val >> (8 * i)) & 0xff, 1);
 }
 
 const ref_wr_t *
@@ -330,6 +337,7 @@ lin2phys(uint32_t lin)
 
 /* ---- page-end look-ahead (see X86REF_CLIPPED in 386_common.h) */
 int x86ref_clip_on = 0;
+int x86ref_rep_whole = 1;    /* (x86_ops_rep.h: no yield of a REP string instruction by cycles) */
 static uint32_t clip_ins = 0xFFFFFFFFu, clip_pe = 0;
 static uint32_t clip_for(uint32_t lin);
 /* a code read at linear a: beyond the end of the page of the instruction now running, which
@@ -367,7 +375,7 @@ insn_len(const uint8_t *b, int n, int d32)
     if (op == 0x0F) {
         NEED(i);
         op = b[i++];
-        if (op <= 0x03 || (op >= 0x20 && op <= 0x23) || op == 0x24 || op == 0x26 || (op >= 0x90 && op <= 0x9F) ||
+        if (op <= 0x03 || (op >= 0x10 && op <= 0x13) || (op >= 0x20 && op <= 0x23) || op == 0x24 || op == 0x26 || (op >= 0x90 && op <= 0x9F) ||
             op == 0xA3 || op == 0xA5 || op == 0xAB || op == 0xAD || op == 0xAF || (op >= 0xB0 && op <= 0xB7) ||
             (op >= 0xBB && op <= 0xC1)) mr = 1;
         else if (op == 0xA4 || op == 0xAC || op == 0xBA) { mr = 1; imm = 1; }
@@ -452,16 +460,19 @@ fetch_cross(uint32_t lin)
     return !!cpu_state.abrt;
 }
 
-/* does the instruction at CS:pc carry a REP prefix? */
+/* is the instruction at CS:pc a string instruction with a REP prefix? (on any other
+   one the prefix is ignored: e.g. F2 75 FD, a JNZ to itself, is no REP to run out) */
 static int
 has_rep(uint32_t lin)
 {
+    int rp = 0;
     for (int i = 0; i < 14; i++) {
         uint8_t b = ram[(lin + i) & rammask & (mem_size * 1024u - 1)];
         switch (b) {
             case 0xf2:
             case 0xf3:
-                return 1;
+                rp = 1;
+                break;
             case 0x26:
             case 0x2e:
             case 0x36:
@@ -473,7 +484,7 @@ has_rep(uint32_t lin)
             case 0xf0:
                 break;
             default:
-                return 0;
+                return rp && (((b >= 0x6c) && (b <= 0x6f)) || ((b >= 0xa4) && (b <= 0xa7)) || ((b >= 0xaa) && (b <= 0xaf)));
         }
     }
     return 0;
@@ -509,17 +520,79 @@ is_xfer(uint32_t lin)
     }
     return 0;
 }
+/* a conditional transfer (Jcc, LOOPcc, JCXZ) not taken: EIP is the next instruction's, which
+   is not checked against the limit here (the 486 faults at that fetch: SDM Jcc "IF condition
+   THEN ... IF tempEIP is not within code segment limit"); (a taken one with displacement 0
+   and a 32-bit operand size cannot be told apart: taken as not taken) */
+static int
+cond_fallthru(uint32_t lin, uint32_t pc0, uint32_t pc)
+{
+    uint32_t msk = rammask & (mem_size * 1024u - 1);
+    uint8_t  b[16];
+    int      i, len;
+    for (i = 0; i < 14; i++) {
+        uint8_t c = ram[(lin + i) & msk];
+        if (c == 0x26 || c == 0x2e || c == 0x36 || c == 0x3e || c == 0x64 || c == 0x65 ||
+            c == 0x66 || c == 0x67 || c == 0xf0 || c == 0xf2 || c == 0xf3)
+            continue;
+        if (!(((c >= 0x70) && (c <= 0x7f)) || ((c >= 0xe0) && (c <= 0xe3)) ||
+              ((c == 0x0f) && (ram[(lin + i + 1) & msk] >= 0x80) && (ram[(lin + i + 1) & msk] <= 0x8f))))
+            return 0;
+        break;
+    }
+    for (i = 0; i < 16; i++)
+        b[i] = ram[lin2phys(cs + pc0 + i) & msk];
+    len = insn_len(b, 16, !!use32);
+    return (len > 0) && (pc == pc0 + (uint32_t) len);
+}
 static struct {
     cpu_state_t st;
     uint32_t    use32;
     int         stack32, oldcpl, optype;
     uint16_t    oldcs, cur_status;
+    uint32_t    dr6;
 } snap;
+int x86ref_xfer_on;      /* (386_dynarec.c: no trap after a transfer beyond the CS limit) */
+static uint32_t xf_ph, xf_pc0;    /* (the transfer being run: a step's first instruction, or the one after MOV / POP SS) */
+static uint16_t xf_cs;
+static int cond_fallthru(uint32_t lin, uint32_t pc0, uint32_t pc);
+/* the transfer being run leaves EIP beyond the CS limit and was taken: #GP(0) at it, no trap
+   after it (a not-taken Jcc / LOOP completes: its TF trap comes first, then the fetch #GP) */
+int
+x86ref_xfer_faults(void)
+{
+    return x86ref_xfer_on && (cpu_state.pc > cpu_state.seg_cs.limit_high) &&
+           !((CS == xf_cs) && cond_fallthru(xf_ph, xf_pc0, cpu_state.pc));
+}
+static int pc_user = -1;   /* (CPL 3 at the last fetch-page check, ref_step) */
+/* a far CALL (9A, FF /3): the 486 pushes the old CS and EIP before the branch fault of a
+   target beyond the CS limit is resolved (SDM Vol. 3 22.31.3): the pushes stay in memory */
+static int
+is_fcall(uint32_t lin)
+{
+    uint32_t msk = rammask & (mem_size * 1024u - 1);
+    for (int i = 0; i < 14; i++) {
+        uint8_t b = ram[(lin + i) & msk];
+        switch (b) {
+            case 0x26: case 0x2e: case 0x36: case 0x3e: case 0x64: case 0x65:
+            case 0x66: case 0x67: case 0xf0: case 0xf2: case 0xf3:
+                continue;
+            case 0x9a:
+                return 1;
+            case 0xff:
+                return ((ram[(lin + i + 1) & msk] >> 3) & 7) == 3;
+            default:
+                return 0;
+        }
+    }
+    return 0;
+}
 static void
 snap_take(void)
 {
     flags_rebuild();
     snap.st         = cpu_state;
+    snap.dr6        = dr[6];
     snap.use32      = use32;
     snap.stack32    = stack32;
     snap.oldcpl     = oldcpl;
@@ -530,13 +603,23 @@ snap_take(void)
 /* undo the step (registers and the memory written since log entry w0), then
    deliver #GP(0) at the instruction as exec386 does for a faulting one */
 static void
-xfer_fault(int w0)
+xfer_fault(int w0, int keep)
 {
-    int a;
+    int a, n = w0;
+    /* (the accessed / dirty bits stay: the 486 translated the push of a CALL before
+       the transfer's #GP, see the core's st_tr; a far CALL's pushes stay too: keep) */
     for (int i = wlog_n - 1; i >= w0; i--)
-        ram[wlog[i].addr] = wlog_old[i];
-    wlog_n         = w0;
+        if (!wlog_ad[i] && !keep)
+            ram[wlog[i].addr] = wlog_old[i];
+    for (int i = w0; i < wlog_n; i++)
+        if (wlog_ad[i] || keep) {
+            wlog[n] = wlog[i]; wlog_old[n] = wlog_old[i]; wlog_ad[n++] = wlog_ad[i];
+        }
+    wlog_n         = n;
     cpu_state      = snap.st;
+    dr[6]          = snap.dr6;      /* (a faulting instruction sets no B bit, takes no trap) */
+    trap           = 0;
+    dr6_b_pend     = 0;
     use32          = snap.use32;
     stack32        = snap.stack32;
     oldcpl         = snap.oldcpl;
@@ -577,8 +660,45 @@ cs_past_limit(uint32_t pc0)
     for (int k = 0; k < 16; k++)
         b[k] = ram[lin2phys(cs + pc0 + k) & rammask & (mem_size * 1024u - 1)];
     len = insn_len(b, 16, !!use32);
-    return (len > 0) && (pc0 + (uint32_t) len - 1 > lim);
+    if (!((len > 0) && (pc0 + (uint32_t) len - 1 > lim)))
+        return 0;
+    /* the bytes up to the limit are fetched first: their #PF comes before the #GP (the 486
+       and Bochs check the limit when the fetch passes it); 86Box then runs into that #PF */
+    if (cr0 >> 31) {
+        for (uint32_t o = pc0; o <= lim; o++)
+            if (mmutranslate_noabrt(cs + o, 0) == 0xffffffffffffffffULL)
+                return 0;
+        /* (that fetch translates their pages: the accessed bits, as the 486's walk) */
+        for (uint32_t o = pc0; o <= lim; o++)
+            if ((o == pc0) || !((cs + o) & 0xfff))
+                (void) mmutranslatereal(cs + o, 0);
+    }
+    return 1;
 }
+
+/* the instruction after MOV / POP SS (86Box runs it inside their handler): the same limit
+   check as at a step's first instruction (the 486 fetches it as any other) */
+static int      ss_x;       /* (that instruction is a transfer: checked as a step's first, ref_step) */
+static int      ss_w0;
+static uint32_t ss_ph, ss_pc0;
+static int
+ss_next_bad(void)
+{
+    if (cs_past_limit(cpu_state.pc))
+        return 1;
+    /* (a transfer beyond the limit: #GP(0) at it, with the state after MOV / POP SS) */
+    ss_ph = lin2phys(cs + cpu_state.pc);
+    if (is_xfer(ss_ph)) {
+        snap_take();
+        ss_x           = 1;
+        ss_w0          = wlog_n;
+        ss_pc0         = cpu_state.pc;
+        x86ref_xfer_on = 1;
+        xf_ph = ss_ph; xf_pc0 = ss_pc0; xf_cs = CS;
+    }
+    return 0;
+}
+int (*x86ref_ss_next_bad)(void) = ss_next_bad;
 
 /* shutdown held (the testbench's NMI runs): a step that ends in 86Box's reset (a triple
    fault) restores the state from before the instruction instead (RF set), as the core waits
@@ -640,11 +760,20 @@ ref_step(void)
     int      w0   = wlog_n;
 
     x86_was_reset = 0;
+    ss_x          = 0;
+    /* a privilege change to or from CPL 3 (IRET, an interrupt, a task switch): the 486
+       checks every access's U/S bit against the new CPL; 86Box keeps the pages it has cached
+       across the change (getpccache() runs only when the fetch page changes, and a hit in
+       readlookup2 / writelookup2 skips the U/S check), so they are all dropped */
+    if ((CPL == 3) != pc_user) {
+        pc_user = (CPL == 3);
+        flushmmucache();
+    }
     if (hold_shut)
         hs_take();
     if (cs_past_limit(pc0)) {
         snap_take();
-        xfer_fault(w0);             /* (nothing to undo: #GP(0) at the instruction) */
+        xfer_fault(w0, 0);          /* (nothing to undo: #GP(0) at the instruction) */
         rep = 0;
     } else {
         if (xfer)
@@ -670,11 +799,20 @@ ref_step(void)
                 }
             }
             rep = 0;
-        } else
+        } else {
+            x86ref_xfer_on = xfer;
+            xf_ph = ph0; xf_pc0 = pc0; xf_cs = cs0;
             run_one();
+            x86ref_xfer_on = 0;
+        }
         /* (a delivered fault leaves EIP at its handler, inside the limit) */
-        if (xfer && !x86_was_reset && (cpu_state.pc > cpu_state.seg_cs.limit_high))
-            xfer_fault(w0);
+        if (xfer && !x86_was_reset && (cpu_state.pc > cpu_state.seg_cs.limit_high) &&
+            !((CS == cs0) && cond_fallthru(ph0, pc0, cpu_state.pc)))
+            xfer_fault(w0, is_fcall(ph0));
+        else if (ss_x && !x86_was_reset && (cpu_state.pc > cpu_state.seg_cs.limit_high) &&
+                 !((CS == cs0) && cond_fallthru(ss_ph, ss_pc0, cpu_state.pc)))
+            xfer_fault(ss_w0, is_fcall(ss_ph));
+        ss_x = 0;
     }
     if (rep && !trp) {
         /* a REP string instruction yields with pc at its start while the
@@ -742,6 +880,10 @@ ref_interrupt(int vector)
 {
     uint32_t addr;
 
+    /* an external interrupt wakes a HLT: the frame holds the address past it (as exec386) */
+    if (cpu_halted)
+        cpu_state.pc++;
+    cpu_halted = 0;
     flags_rebuild();
     oldcs           = CS;
     cpu_state.oldpc = cpu_state.pc;
@@ -795,8 +937,9 @@ extern uint64_t mmutranslate_noabrt(uint32_t addr, int rw);
 uint32_t
 ref_phys(uint32_t lin)
 {
+    /* (with the A20 mask, as the model's accesses: rammask) */
     if (!(cr0 >> 31))
-        return lin;
+        return lin & rammask;
     uint64_t a = mmutranslate_noabrt(lin, 0);
-    return (a > 0xffffffffULL) ? lin : (uint32_t) a;
+    return ((a > 0xffffffffULL) ? lin : (uint32_t) a) & rammask;
 }
