@@ -6,7 +6,8 @@ else (BIOS, VGA, sound, disks, OSD) is ao486's, and the ao486 README below still
 
 ## Installation
 
-- Copy `ao486_TetriumSX_<date>.rbf` from `releases` to `_Computer` on the SD card.
+- Copy `ao486_TetriumSX_<date>.rbf` from `releases/stable` (or the overclocked
+  `ao486_TetriumSX_OC_<date>.rbf` from `releases/oc`) to `_Computer` on the SD card.
 - Copy [boot0.rom](releases/boot0.rom) to `games/ao486`. The BIOS must be from 2026-11-20 or
   newer: with an older one, programs that use the BIOS wait function hang (e.g. Windows 98 boot).
 
@@ -18,6 +19,13 @@ regular ao486's settings are not affected.
 - CPU Clock (main menu): 69, 35, 17 or 8.7 MHz
 
 For games that need a slower PC than 8.7 MHz, or L1 cache off, use regular ao486.
+
+## Overclocked build
+
+`releases/oc` has builds that run the CPU at 82 MHz instead of 69 MHz (CPU Clock: 82, 41, 20 or
+10 MHz). They are about 18% faster than the stable build, but do not meet Quartus timing at
+82 MHz, so they may be unstable on some boards. Try the stable build before reporting a problem.
+The latest release (20261129) has no OC build: it was too unstable.
 
 ## Performance
 
@@ -48,7 +56,7 @@ Regular ao486 (90 MHz) and TetriumSX (69 MHz) on the same MiSTer.
 
 ## Reporting bugs
 
-Open an issue here only if the problem happens on this core and regular ao486
+Open an issue here only if the problem happens on the stable build and regular ao486
 handles the same program correctly (same BIOS, disk image and settings). If regular ao486 fails
 too, it's an ao486 issue: report it to [ao486_MiSTer](https://github.com/MiSTer-devel/ao486_MiSTer/issues).
 
@@ -61,12 +69,14 @@ too, it's an ao486 issue: report it to [ao486_MiSTer](https://github.com/MiSTer-
   replaces ao486's L2 cache: the CPU's 64-bit memory port goes straight to DDR3 (a
   critical-word-first line fill that wraps around its line is two DDR3 reads).
 - `sim/tetrium`: Verilator simulation of the whole system.
+- The OC build differs only in the PLL output (`rtl/pll/pll_0002.v`: c0 hi/lo 6/5, 81.82 MHz)
+  and the clock tables and CPU Clock names in `ao486.sv` (81818181, `'h20605`).
 
 Build with Quartus 17.0, see "Building core" below.
 
 ## FPGA resources
 
-Release build (DE10-Nano, Cyclone V 5CSEBA6, Quartus 17.0, seed 2). Worst setup slack
+Stable release build (DE10-Nano, Cyclone V 5CSEBA6, Quartus 17.0, seed 2). Worst setup slack
 +0.335 ns on the 69 MHz system clock, all clocks met.
 
 | | Whole core | Tetrium CPU |
